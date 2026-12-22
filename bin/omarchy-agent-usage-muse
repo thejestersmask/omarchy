@@ -17,21 +17,20 @@ session counts, per-day and per-model breakdowns. Sources (all local):
     Code sign-in), in every session root (profiles and PI_CODING_AGENT_DIR
     included).
 
-Subscription windows (additive, authoritative only): when the CLI is signed
-in via `muse login`, the collector probes the client's own key endpoint
-(`POST https://api.meta.ai/muse-code/key` with the OAuth token from
-`MUSE_AUTH_PATH`, else `~/.config/muse/auth.json`) for `subs_usage`
-session (5-hour) + weekly percents with reset times plus `subs_tier_name` —
-the same figures the TUI's `/usage` overlay shows. Minting is idempotent so
-polling is safe; the token travels only in the Authorization header and
-neither it nor the returned API key is persisted, and the login file is only
-ever read, never refreshed or rewritten. A failed check keeps the last good
-windows, marked stale. Pay-as-you-go accounts
-and active plans that return no `subs_usage` (e.g. Muse Code Power Usage)
-have no subscription windows, so limits stay empty — the plan name (none for
-pay-as-you-go) plus local metering still show. No estimated meters from manual caps: without an
-authoritative probe the panel shows measured usage only. The agents panel
-only ever reads the JSON this prints.
+Subscription windows (additive, authoritative only): when the `muse` CLI is
+installed, the collector runs `muse usage --json` without a shell (with a
+timeout, behind `LimitsCache` reuse) so the CLI owns sign-in, keychain storage,
+and token refresh, and this collector never reads or sends the OAuth token.
+`allowance.window` and `allowance.weekly` map to Session and Weekly windows
+labeled from their reported durations, with reset times; the CLI returns a tier
+id rather than a display name, so `tierLabel` keeps the last known label or
+stays empty. A failed check keeps the last good windows marked stale (and sets
+`retryAdvised` on timeout). When `muse` is not installed, local metering stands
+alone; the collector asks for `muse login` only when the CLI reports that it is
+signed out. When the CLI reports no windows (pay-as-you-go, API key, or
+`server_sent_no_usage`), limits stay empty — never estimated, never zeroed —
+and local metering still shows. The agents panel only ever reads the JSON this
+prints.
 """
 
 import argparse
@@ -41,9 +40,9 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
-import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -51,27 +50,25 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.environ["OMARCHY_PATH"], "shell", "plugins", "agents"))
 from collectors import (  # noqa: E402
-  HttpError,
   LimitsCache,
   Stats,
-  account_key,
   base_record,
   cache_root,
   cached_scan,
   config_home,
   data_home,
   emit,
+  find_command,
   now_ms,
   number,
-  open_json,
   opencode_db,
   pi_session_roots,
   read_json,
+  runtime_env,
   scan_max_age,
   scan_opencode,
   scan_pi_sessions,
   token_count,
-  trusted_endpoint,
   warn,
   write_json,
 )
@@ -85,6 +82,13 @@ AGENT_NAME = "Muse"
 MAX_MODEL_NAME_LEN = 120
 MAX_SESSION_BYTES = 512 * 1024 * 1024
 
+CLI_TIMEOUT_SECONDS = 30
+CLI_MAX_OUTPUT_BYTES = 256 * 1024
+SUPPORTED_USAGE_SCHEMA = 1
+NO_WINDOWS_REASONS = ("server_sent_no_usage", "no_allowance", "api_key")
+PAYG_REASONS = ("no_allowance", "api_key")
+SIGNED_OUT_REASONS = ("not_logged_in", "signed_out", "unauthenticated", "auth_required")
+
 # What the scan counts, stored beside the shared scan cache's own version and
 # required to match on reuse. Bump when the counting changes so old caches
 # are rescanned instead of trusted. 3: prompts and sessions from the session
@@ -94,12 +98,6 @@ MAX_SESSION_BYTES = 512 * 1024 * 1024
 CACHE_SCHEMA_VERSION = 7
 
 
-def key_endpoint() -> str:
-  # Overridable for tests, which point it at a local stub instead of Meta's
-  # key service.
-  return os.environ.get("MUSE_KEY_ENDPOINT") or "https://api.meta.ai/muse-code/key"
-
-
 def percent_number(value):
   if isinstance(value, bool):
     return -1.0
@@ -107,7 +105,9 @@ def percent_number(value):
     parsed = float(value)
   except (TypeError, ValueError):
     return -1.0
-  return min(1.0, max(0.0, parsed / 100.0)) if math.isfinite(parsed) else -1.0
+  if not math.isfinite(parsed) or parsed < 0:
+    return -1.0
+  return min(1.0, parsed / 100.0)
 
 
 def model_name(raw):
@@ -500,36 +500,76 @@ def scan_shared_stores(stats):
 # ------------------------------------------------------------------ limits
 #
 # Additive subscription windows only. Local metering above always runs; this
-# section only fills `limits`/`tierLabel`/status when the authoritative key
-# probe answers. Pay-as-you-go and active plans without `subs_usage` have no
-# subscription windows: no token, a PAYG probe, or an active probe with no
-# subs_usage means limits stay empty (never estimated, never zeroed) and
-# local metering still shows. The OAuth token goes nowhere but
-# the Authorization header; only plan label + usage figures enter the record.
+# section asks the installed `muse` CLI (`muse usage --json`) for allowance
+# windows so the CLI owns sign-in, keychain storage, and token refresh, and
+# this collector never reads or sends the OAuth token. Without the CLI, local
+# metering stands alone; a signed-out CLI asks for `muse login`. The CLI only
+# reports a tier id (not a display plan name), so `tierLabel` keeps the last
+# known label or stays empty — never guessed.
 
 
-def muse_config_dir() -> Path:
-  return config_home() / "muse"
+def mise_shims_dir(env: dict[str, str]) -> str:
+  mise_data = env.get("MISE_DATA_DIR") or os.path.join(
+    env.get("XDG_DATA_HOME") or os.path.join(str(Path.home()), ".local", "share"),
+    "mise",
+  )
+  return os.path.abspath(os.path.join(mise_data, "shims"))
 
 
-def read_access_token() -> str:
+def is_lazy_launcher(path: str, env: dict[str, str]) -> bool:
+  # omarchy-mise-install writes a wrapper whose first step is `mise use -g`,
+  # and mise shims exec `mise x`; running either would install Muse in the
+  # background during a usage refresh.
+  if os.path.dirname(os.path.abspath(path)) == mise_shims_dir(env):
+    return True
+  if os.path.islink(path):
+    mise = find_command("mise")
+    return bool(mise) and os.path.realpath(path) == os.path.realpath(mise)
   try:
-    raw = (os.environ.get("MUSE_AUTH_PATH") or "").strip()
-    path = Path(os.path.expandvars(os.path.expanduser(raw))) if raw else (muse_config_dir() / "auth.json")
-    data = json.loads(path.read_text(encoding="utf-8"))
-  except Exception:
-    return ""
-  # Every level checked: a login file that parses to a list, or whose
-  # `providers` is not an object, is a missing credential, not a crash.
-  if not isinstance(data, dict):
-    return ""
-  providers = data.get("providers")
-  if not isinstance(providers, dict):
-    return ""
-  login = providers.get("meta")
-  if not isinstance(login, dict):
-    return ""
-  return str(login.get("access_token") or "")
+    with open(path, "rb") as handle:
+      head = handle.read(4096)
+    return b"mise use" in head or b"mise x " in head
+  except OSError:
+    return False
+
+
+def find_muse_binary() -> str | None:
+  env = runtime_env()
+  for directory in env.get("PATH", "").split(os.pathsep):
+    if not directory:
+      continue
+    candidate = os.path.join(directory, "muse")
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK) and not is_lazy_launcher(candidate, env):
+      return candidate
+  # `mise which` prints only an already-installed binary, so a lazy mise spec
+  # never triggers a download during a background refresh.
+  mise = find_command("mise")
+  if mise:
+    try:
+      out = subprocess.run(
+        [mise, "which", "muse"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=dict(env, MISE_OFFLINE="1"),
+        timeout=10,
+      )
+      resolved = out.stdout.strip()
+      if out.returncode == 0 and resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK) and not is_lazy_launcher(resolved, env):
+        return resolved
+    except Exception:
+      pass
+  return None
+
+
+def format_window_label(base: str, mins: int, allow_days: bool = False) -> str:
+  if mins <= 0:
+    return base
+  if allow_days and mins >= 1440 and mins % 1440 == 0:
+    return f"{base} ({mins // 1440}-day)"
+  if mins >= 60 and mins % 60 == 0:
+    return f"{base} ({mins // 60}-hour)"
+  return f"{base} ({mins}m)"
 
 
 def normalize_reset_at(value) -> str:
@@ -538,13 +578,12 @@ def normalize_reset_at(value) -> str:
   try:
     ts = float(value)
   except Exception:
-    # Some answers give the reset as an ISO time, which omp reads too.
     try:
       parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
     except ValueError:
       return ""
     return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).isoformat()
-  if ts <= 0:
+  if not math.isfinite(ts) or ts <= 0:
     return ""
   # Epoch seconds; accept milliseconds too.
   if ts >= 1e12:
@@ -555,108 +594,131 @@ def normalize_reset_at(value) -> str:
     return ""
 
 
-def probe_key(access_token: str) -> dict:
-  # MUSE_KEY_ENDPOINT moves the endpoint, never the token onto a connection
-  # anyone on the way can read.
-  if not trusted_endpoint(key_endpoint()):
-    return {"ok": False, "helpText": "MUSE_KEY_ENDPOINT must use HTTPS (plain HTTP only for loopback). Local Muse stats are still shown."}
-  request = urllib.request.Request(
-    key_endpoint(),
-    data=json.dumps({}).encode(),
-    method="POST",
-    headers={
-      "Authorization": "Bearer " + access_token,
-      "Accept": "application/json",
-      "Content-Type": "application/json",
-    },
-  )
-  try:
-    payload = open_json(request, timeout=10)
-  except HttpError as error:
-    if error.status in (401, 403):
-      return {"ok": False, "expired": True,
-              "helpText": "Muse's saved sign-in was rejected. Run `muse login` to refresh it."}
-    if error.status:
-      return {"ok": False,
-              "helpText": f"Muse's usage endpoint returned status {error.status}. Local Muse stats are still shown."}
-    if error.transport:
-      return {"ok": False, "transport": True,
-              "helpText": "Couldn't reach Muse's usage endpoint. Retrying shortly. Local Muse stats are still shown."}
-    # The server answered but not with JSON: a shape change, not a network
-    # failure. No retryAdvised — re-asking won't fix the parser.
-    return {"ok": False, "helpText": "Muse's usage endpoint returned an unreadable response. Local Muse stats are still shown."}
+def is_signed_out_stderr(stderr: str) -> bool:
+  lower = (stderr or "").lower()
+  return any(phrase in lower for phrase in ("not logged in", "run `muse login`", "logged out", "signed out"))
 
-  usage = payload.get("subs_usage") if isinstance(payload, dict) else None
-  if not isinstance(usage, dict):
-    # PAYG account: key mints fine but there is no subscription window to
-    # meter (live shape: is_subs_active=false, subs_tier_name=null, no
-    # subs_usage). Local metering is the whole story — stay silent, not an
-    # error.
-    if isinstance(payload, dict) and payload.get("is_subs_active") is False:
-      return {"ok": False, "payg": True}
-    # Active plan without windows (live shape on Muse Code Power Usage:
-    # is_subs_active=true, subs_tier_name set, no subs_usage key at all).
-    # That is the steady answer, not a snapshot about to appear: keep the
-    # tier, show local metering only, stay silent like PAYG.
-    if isinstance(payload, dict) and payload.get("is_subs_active") is True:
-      tier_hint = str(payload.get("subs_tier_name") or "")
-      return {"ok": False, "silent": True, "tierLabel": tier_hint}
-    tier_hint = str(payload.get("subs_tier_name") or "") if isinstance(payload, dict) else ""
-    return {"ok": False, "tierLabel": tier_hint,
-            "helpText": "Muse's usage endpoint returned no usage. Local Muse stats are still shown."}
+
+def parse_cli_usage(payload) -> dict:
+  if not isinstance(payload, dict):
+    return {"ok": False, "helpText": "`muse usage --json` returned an unreadable response. Local Muse stats are still shown."}
+  schema_version = payload.get("schemaVersion")
+  if isinstance(schema_version, bool) or schema_version != SUPPORTED_USAGE_SCHEMA:
+    return {"ok": False, "helpText": "`muse usage --json` returned an unsupported schema. Local Muse stats are still shown."}
+
+  allowance = payload.get("allowance")
+  if allowance is None:
+    reason = str(payload.get("reason") or "").strip().lower()
+    if reason in SIGNED_OUT_REASONS:
+      return {"ok": False, "signedOut": True}
+    if reason in NO_WINDOWS_REASONS or reason == "":
+      return {"ok": False, "noWindows": True, "payg": reason in PAYG_REASONS}
+    return {"ok": False, "helpText": "`muse usage --json` returned no usage. Local Muse stats are still shown."}
+  if not isinstance(allowance, dict):
+    return {"ok": False, "helpText": "`muse usage --json` returned an unreadable allowance. Local Muse stats are still shown."}
 
   limits = []
-  window = usage.get("window") or {}
-  if isinstance(window, dict) and window.get("used_percent") is not None:
-    percent = percent_number(window.get("used_percent"))
-    if percent >= 0:
-      mins = number(window.get("window_duration_mins"))
-      if mins >= 60 and mins % 60 == 0:
-        label = f"Session ({mins // 60}-hour)"
-      else:
-        label = f"Session ({mins}m)" if mins > 0 else "Session"
-      limits.append({"label": label, "percent": percent, "resetsAt": normalize_reset_at(window.get("resets_at"))})
-  weekly = usage.get("weekly") or {}
-  if isinstance(weekly, dict) and weekly.get("used_percent") is not None:
-    percent = percent_number(weekly.get("used_percent"))
-    if percent >= 0:
-      limits.append({"label": "Weekly (7-day)", "percent": percent, "resetsAt": normalize_reset_at(weekly.get("resets_at"))})
+  for key, base, allow_days in (("window", "Session", False), ("weekly", "Weekly", True)):
+    entry = allowance.get(key)
+    if entry is None:
+      continue
+    if not isinstance(entry, dict):
+      return {"ok": False, "helpText": "`muse usage --json` returned an unreadable window. Local Muse stats are still shown."}
+    if entry.get("usedPercent") is None:
+      continue
+    percent = percent_number(entry.get("usedPercent"))
+    if percent < 0:
+      return {"ok": False, "helpText": "`muse usage --json` returned an invalid usage percentage. Local Muse stats are still shown."}
+    mins = number(entry.get("windowDurationMins"))
+    resets_raw = entry.get("resetsAtMs")
+    if resets_raw is None:
+      resets_raw = entry.get("resetsAt")
+    limits.append({
+      "label": format_window_label(base, mins, allow_days=allow_days),
+      "percent": percent,
+      "resetsAt": normalize_reset_at(resets_raw),
+    })
 
   if not limits:
-    tier_hint = str(payload.get("subs_tier_name") or "") if isinstance(payload, dict) else ""
-    return {"ok": False, "tierLabel": tier_hint,
-            "helpText": "Muse's usage endpoint returned no limits. Local Muse stats are still shown."}
-  tier = ""
-  if isinstance(payload, dict):
-    tier = str(payload.get("subs_tier_name") or "")
-  return {"ok": True, "limits": limits, "tierLabel": tier}
+    return {"ok": False, "helpText": "`muse usage --json` returned no limits. Local Muse stats are still shown."}
+  return {"ok": True, "limits": limits}
+
+
+def probe_cli(muse_bin: str) -> dict:
+  env = runtime_env()
+  env["MUSE_NO_AUTO_UPDATE"] = "1"
+  env["MUSE_LOGIN"] = "0"
+  try:
+    proc = subprocess.run(
+      [muse_bin, "usage", "--json"],
+      env=env,
+      stdin=subprocess.DEVNULL,
+      capture_output=True,
+      text=True,
+      errors="replace",
+      timeout=CLI_TIMEOUT_SECONDS,
+    )
+  except subprocess.TimeoutExpired:
+    return {"ok": False, "timeout": True,
+            "helpText": "Timed out reading usage from `muse`. Retrying shortly. Local Muse stats are still shown."}
+  except FileNotFoundError:
+    return {"ok": False, "missing": True}
+  except (OSError, subprocess.SubprocessError):
+    return {"ok": False, "helpText": "Couldn't run `muse usage --json`. Local Muse stats are still shown."}
+
+  stdout = proc.stdout or ""
+  if len(stdout) > CLI_MAX_OUTPUT_BYTES:
+    return {"ok": False, "helpText": "`muse usage --json` returned an oversized response. Local Muse stats are still shown."}
+
+  payload = None
+  stripped = stdout.strip()
+  if stripped:
+    try:
+      payload = json.loads(stripped)
+    except ValueError:
+      payload = None
+
+  if proc.returncode != 0:
+    if is_signed_out_stderr(proc.stderr or ""):
+      return {"ok": False, "signedOut": True}
+    if (
+      isinstance(payload, dict)
+      and not isinstance(payload.get("schemaVersion"), bool)
+      and payload.get("schemaVersion") == SUPPORTED_USAGE_SCHEMA
+      and payload.get("allowance") is None
+    ):
+      reason = str(payload.get("reason") or "").strip().lower()
+      if reason in SIGNED_OUT_REASONS:
+        return {"ok": False, "signedOut": True}
+      if reason in PAYG_REASONS:
+        return {"ok": False, "noWindows": True, "payg": True}
+    return {"ok": False,
+            "helpText": f"`muse usage --json` exited with status {proc.returncode}. Local Muse stats are still shown."}
+
+  if payload is None:
+    return {"ok": False, "helpText": "`muse usage --json` returned an unreadable response. Local Muse stats are still shown."}
+  return parse_cli_usage(payload)
 
 
 def collect_limits(force: bool) -> dict:
   result = {"limits": [], "tierLabel": "", "usageStatusText": "", "authHelpText": "", "stale": False, "fetchedAtMs": 0}
 
-  access_token = read_access_token()
-  if access_token == "":
-    # No login. Muse Spark used only through opencode's meta provider signs
-    # in with a Model API key, not `muse login`, so that alone is no reason
-    # to ask for one; the Muse CLI's own home on this machine is.
-    if muse_config_dir().is_dir() or muse_sessions_root().is_dir():
-      result["usageStatusText"] = "Waiting for auth"
-      result["authHelpText"] = "Run `muse login` to show Muse's session and weekly limits."
+  muse_bin = find_muse_binary()
+  if not muse_bin:
     return result
-  result["signedIn"] = True
 
-  # Keyed by who the token signs in as (the JWT's subject when it is one), so
-  # a machine signed in to someone else never shows the last one's windows,
-  # and a refreshed token keeps the same cache. A window kept from an earlier
-  # check whose reset has passed comes back at zero: the period it measured
-  # is over.
+  # Keyed by Muse's config directory rather than an account id: the CLI owns
+  # auth and reports no account identity, and this collector never reads the
+  # token. Reuse is bounded to 15s, cleared on signed-out, and bypassed by
+  # --force.
   try:
-    probe_cache = LimitsCache(AGENT_ID, account_key(access_token))
+    probe_cache = LimitsCache(AGENT_ID, str(config_home() / "muse"))
     cached, fallback, fetched_at = probe_cache.data, probe_cache.limits, probe_cache.fetched_at
   except Exception as exc:
     warn(f"could not read limits cache ({exc})")
     probe_cache, cached, fallback, fetched_at = None, {}, [], 0
+  # `muse usage --json` returns a tier id rather than a plan display name, so
+  # preserve any previously cached tierLabel or leave it empty — never guess.
   result["tierLabel"] = str(cached.get("tierLabel") or "")
 
   # The last good windows, marked stale, with when they were measured.
@@ -665,43 +727,56 @@ def collect_limits(force: bool) -> dict:
     result["stale"] = True
     result["fetchedAtMs"] = fetched_at if fallback else 0
 
-  # Minting is idempotent and cheap (the same key comes back every call), so
-  # the reuse only absorbs repeated panel opens. A plan without windows is an
-  # answer too, and stands in like any other.
+  # Reuse a recent answer so repeated panel opens do not respawn the CLI.
+  # A signed-in answer with no windows stands in like any other.
   if probe_cache is not None and probe_cache.fresh(force, allow_empty=True):
+    result["signedIn"] = True
     result["limits"] = fallback
     result["fetchedAtMs"] = fetched_at if fallback else 0
     return result
 
-  probe = probe_key(access_token)
+  probe = probe_cli(muse_bin)
+  if probe.get("missing"):
+    result["tierLabel"] = ""
+    return result
   if probe["ok"]:
+    result["signedIn"] = True
     result["limits"] = probe["limits"]
-    result["tierLabel"] = probe.get("tierLabel") or result["tierLabel"]
     if probe_cache is not None:
       result["fetchedAtMs"] = probe_cache.save(probe["limits"], tierLabel=result["tierLabel"])
     else:
       result["fetchedAtMs"] = now_ms()
     return result
 
-  if probe.get("transport"):
-    result["retryAdvised"] = True
-  if probe.get("payg") or probe.get("silent"):
-    # Authenticated PAYG names no plan; an active plan without windows keeps
-    # its name. Either way local metering stands alone, silent — not an
-    # error, not expired — and the cached windows go with the old plan, so
-    # a later failed check can't bring them back.
-    result["tierLabel"] = "" if probe.get("payg") else probe.get("tierLabel") or result["tierLabel"]
+  if probe.get("signedOut"):
+    result["tierLabel"] = ""
+    if probe_cache is not None:
+      try:
+        probe_cache.path.unlink(missing_ok=True)
+      except OSError:
+        pass
+    result["usageStatusText"] = "Waiting for auth"
+    result["authHelpText"] = "Run `muse login` to show Muse's session and weekly limits."
+    return result
+
+  if probe.get("noWindows"):
+    # Authenticated account with no reported windows (PAYG, API key, or
+    # server_sent_no_usage): local metering stands alone, silent — not an
+    # error, not expired — and cached windows are cleared so a later failure
+    # cannot resurrect stale meters.
+    result["signedIn"] = True
+    if probe.get("payg"):
+      result["tierLabel"] = ""
     if probe_cache is not None:
       probe_cache.save([], tierLabel=result["tierLabel"], noWindows=True)
     return result
+
+  if probe.get("timeout"):
+    result["retryAdvised"] = True
   keep_cached()
-  if probe.get("expired"):
-    result["usageStatusText"] = "Sign-in expired"
-    result["authHelpText"] = probe["helpText"]
-  elif not fallback:
+  if not fallback:
     result["usageStatusText"] = "Muse limits unavailable"
     result["authHelpText"] = probe["helpText"]
-    result["tierLabel"] = probe.get("tierLabel") or result["tierLabel"]
   return result
 
 
